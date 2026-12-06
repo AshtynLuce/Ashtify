@@ -3,15 +3,21 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { upload } from '@vercel/blob/client';
 
 const j = (u, o) => fetch(u, o).then(r => r.json());
-const fmt = s => (s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '');
+const fmt = s => (s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '0:00');
 const AUDIO = /\.(mp3|flac|m4a|aac|ogg|opus|wav)$/i;
+const hue = s => ([...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 37) % 360;
+
+function Cover({ t }) {
+  return t.cover
+    ? <img src={t.cover} alt="" loading="lazy" />
+    : <div className="ph" style={{ background: `hsl(${hue(t.title)} 35% 28%)` }}>{t.title[0]}</div>;
+}
 
 export default function Home() {
   const [tracks, setTracks] = useState([]);
   const [lists, setLists] = useState([]);
+  const [member, setMember] = useState([]); // [{playlist_id, track_id, position}]
   const [view, setView] = useState('all');
-  const [shown, setShown] = useState([]);
-  const [tick, setTick] = useState(0);
   const [queue, setQueue] = useState([]);
   const [idx, setIdx] = useState(-1);
   const [shuffle, setShuffle] = useState(false);
@@ -20,40 +26,52 @@ export default function Home() {
   const [pos, setPos] = useState(0);
   const [status, setStatus] = useState('');
   const [drag, setDrag] = useState(false);
+  const [pick, setPick] = useState(null); // track being added to playlists
   const audio = useRef(null);
   const cur = queue[idx];
 
   const load = useCallback(async () => {
-    setTracks(await j('/api/tracks'));
-    setLists(await j('/api/playlists'));
+    const [t, l, m] = await Promise.all([j('/api/tracks'), j('/api/playlists'), j('/api/memberships')]);
+    setTracks(t); setLists(l); setMember(m);
   }, []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    (async () => setShown(view === 'all' ? tracks : await j(`/api/playlists/${view}`)))();
-  }, [view, tracks, tick]);
+    const onKey = e => e.key === 'Escape' && setPick(null);
+    addEventListener('keydown', onKey); return () => removeEventListener('keydown', onKey);
+  }, []);
 
-  // Load and play whenever the current track changes; wire up lock-screen controls.
+  const shown = view === 'all'
+    ? tracks
+    : member.filter(m => String(m.playlist_id) === String(view)).map(m => tracks.find(t => t.id === m.track_id)).filter(Boolean);
+  const inList = (pl, tid) => member.some(m => m.playlist_id === pl && m.track_id === tid);
+
   useEffect(() => {
-    const a = audio.current;
-    if (!cur) return;
-    a.src = cur.url; a.play().catch(() => {});
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: cur.title, artist: cur.artist || '', album: cur.album || '',
-        artwork: cur.cover ? [{ src: cur.cover }] : [],
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', () => step(1));
-      navigator.mediaSession.setActionHandler('previoustrack', () => step(-1));
-    }
+    if (!cur || !('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: cur.title, artist: cur.artist || '', album: cur.album || '',
+      artwork: cur.cover ? [{ src: cur.cover }] : [],
+    });
+    navigator.mediaSession.setActionHandler('nexttrack', () => step(1));
+    navigator.mediaSession.setActionHandler('previoustrack', () => step(-1));
   }, [cur?.id]); // eslint-disable-line
 
-  function play(list, i) { setQueue(list); setIdx(i); }
+  // Start playback directly inside the click so browsers always allow it.
+  function start(list, i) {
+    const a = audio.current;
+    setQueue(list); setIdx(i);
+    a.src = list[i].url;
+    a.play().catch(e => setStatus(`Can't play this file: ${e.message}`));
+  }
+  function play(list, i) {
+    if (cur && cur.id === list[i].id) { const a = audio.current; return a.paused ? a.play() : a.pause(); }
+    start(list, i);
+  }
   function step(dir, auto) {
     if (!queue.length) return;
     let n = shuffle ? Math.floor(Math.random() * queue.length) : idx + dir;
-    if (n >= queue.length) { if (!repeat && auto) return setPlaying(false); n = 0; }
+    if (n >= queue.length) { if (!repeat && auto) return; n = 0; }
     if (n < 0) n = queue.length - 1;
-    if (n === idx) { audio.current.currentTime = 0; audio.current.play(); } else setIdx(n);
+    start(queue, n);
   }
 
   async function importFiles(files) {
@@ -80,21 +98,30 @@ export default function Home() {
     setStatus(`Imported ${list.length} track${list.length > 1 ? 's' : ''}.`);
   }
 
-  async function newList() {
+  async function toggle(pl, t) {
+    if (inList(pl, t.id)) {
+      setMember(m => m.filter(x => !(x.playlist_id === pl && x.track_id === t.id)));
+      await fetch(`/api/playlists/${pl}?trackId=${t.id}`, { method: 'DELETE' });
+    } else {
+      setMember(m => [...m, { playlist_id: pl, track_id: t.id, position: 1e9 }]);
+      await j(`/api/playlists/${pl}`, { method: 'POST', body: JSON.stringify({ trackId: t.id }) });
+    }
+    load();
+  }
+  async function newList(forTrack) {
     const name = prompt('Playlist name');
-    if (name) { await j('/api/playlists', { method: 'POST', body: JSON.stringify({ name }) }); load(); }
-  }
-  async function addTo(plId, trackId) {
-    await j(`/api/playlists/${plId}`, { method: 'POST', body: JSON.stringify({ trackId }) });
-    setTick(t => t + 1); load();
-  }
-  async function remove(t) {
-    if (view === 'all') { if (!confirm(`Delete "${t.title}" from your library?`)) return; await fetch(`/api/tracks?id=${t.id}`, { method: 'DELETE' }); load(); }
-    else { await fetch(`/api/playlists/${view}?trackId=${t.id}`, { method: 'DELETE' }); setTick(x => x + 1); load(); }
+    if (!name) return;
+    const pl = await j('/api/playlists', { method: 'POST', body: JSON.stringify({ name }) });
+    if (forTrack) await j(`/api/playlists/${pl.id}`, { method: 'POST', body: JSON.stringify({ trackId: forTrack.id }) });
+    load();
   }
   async function delList() {
     if (!confirm('Delete this playlist? Tracks stay in your library.')) return;
     await fetch(`/api/playlists/${view}`, { method: 'DELETE' }); setView('all'); load();
+  }
+  async function delTrack(t) {
+    if (!confirm(`Delete "${t.title}" from your library?`)) return;
+    await fetch(`/api/tracks?id=${t.id}`, { method: 'DELETE' }); setPick(null); load();
   }
 
   const title = view === 'all' ? 'Library' : lists.find(l => String(l.id) === String(view))?.name;
@@ -109,54 +136,86 @@ export default function Home() {
               <span className="t">{l.name}</span><span className="dim">{l.count}</span>
             </button>
           ))}
-          <button onClick={newList}>New playlist</button>
+          <button onClick={() => newList()}>+ New playlist</button>
         </aside>
 
-        <main className="list"
+        <main className="main"
           onDragOver={e => { e.preventDefault(); setDrag(true); }}
-          onDragLeave={() => setDrag(false)}
+          onDragLeave={e => e.currentTarget === e.target && setDrag(false)}
           onDrop={e => { e.preventDefault(); setDrag(false); importFiles(e.dataTransfer.files); }}>
-          <h2>{title} {view !== 'all' && <button onClick={delList}>Delete playlist</button>}</h2>
-          <label className={`drop ${drag ? 'on' : ''}`} style={{ display: 'block', cursor: 'pointer' }}>
-            {status || 'Drop audio files here, or click to choose'}
-            <input type="file" accept="audio/*" multiple hidden onChange={e => importFiles(e.target.files)} />
-          </label>
-          {!shown.length && <p className="dim">{view === 'all' ? 'Your library is empty. Drop some music above.' : 'This playlist is empty. Add tracks from the Library.'}</p>}
-          {shown.map((t, i) => (
-            <div key={t.id} className={`row ${cur?.id === t.id ? 'cur' : ''}`}>
-              <button style={{ padding: 0, border: 0, background: 'none' }} aria-label={`Play ${t.title}`} onClick={() => play(shown, i)}>
-                {t.cover ? <img src={t.cover} alt="" /> : <div className="ph" />}
-              </button>
-              <div className="t">{t.title}</div>
-              <div className="dim">{[t.artist, t.album].filter(Boolean).join(' – ')}</div>
-              <div className="dim">{fmt(t.duration)}</div>
-              <div className="acts">
-                {view === 'all' && lists.length > 0 && (
-                  <select value="" onChange={e => e.target.value && addTo(e.target.value, t.id)} aria-label="Add to playlist">
-                    <option value="">Add to…</option>
-                    {lists.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
-                  </select>
-                )}
-                <button onClick={() => remove(t)}>{view === 'all' ? 'Delete' : 'Remove'}</button>
-              </div>
+          {drag && <div className="dropveil">Drop to add to your library</div>}
+          <header className="head">
+            <h2>{title}</h2>
+            <div className="acts">
+              {shown.length > 0 && <button className="primary" onClick={() => start(shown, 0)}>Play all</button>}
+              <label className="btn">Add music
+                <input type="file" accept="audio/*" multiple hidden onChange={e => importFiles(e.target.files)} />
+              </label>
+              {view !== 'all' && <button onClick={delList}>Delete playlist</button>}
             </div>
-          ))}
+          </header>
+          <p className="dim status">{status || 'Drag audio files anywhere on this page to add them.'}</p>
+
+          {!shown.length && <p className="empty">{view === 'all' ? 'Your library is empty. Drop some music here to get started.' : 'This playlist is empty. Hit + on any song in the Library to add it.'}</p>}
+          <div className="grid">
+            {shown.map((t, i) => {
+              const isCur = cur?.id === t.id;
+              return (
+                <div key={t.id} className={`card ${isCur ? 'cur' : ''}`}>
+                  <button className="art" onClick={() => play(shown, i)} aria-label={`${isCur && playing ? 'Pause' : 'Play'} ${t.title}`}>
+                    <Cover t={t} />
+                    <span className="pb">{isCur && playing ? '❚❚' : '▶'}</span>
+                  </button>
+                  <button className="plus" onClick={() => setPick(t)} aria-label={`Add ${t.title} to a playlist`}>+</button>
+                  <div className="t name">{t.title}</div>
+                  <div className="t dim">{t.artist || 'Unknown artist'}</div>
+                </div>
+              );
+            })}
+          </div>
         </main>
       </div>
 
+      {pick && (
+        <div className="modal" onClick={() => setPick(null)}>
+          <div className="sheet" onClick={e => e.stopPropagation()} role="dialog" aria-label="Add to playlist">
+            <div className="sheethead"><Cover t={pick} /><div><strong>{pick.title}</strong><div className="dim">{pick.artist}</div></div></div>
+            <div className="pl">
+              {lists.map(l => (
+                <button key={l.id} className={`plrow ${inList(l.id, pick.id) ? 'on' : ''}`} onClick={() => toggle(l.id, pick)}>
+                  <span className="check">{inList(l.id, pick.id) ? '✓' : ''}</span>{l.name}
+                </button>
+              ))}
+              {!lists.length && <p className="dim">No playlists yet.</p>}
+            </div>
+            <div className="sheetfoot">
+              <button onClick={() => newList(pick)}>+ New playlist</button>
+              <button onClick={() => delTrack(pick)}>Delete song</button>
+              <button className="primary" onClick={() => setPick(null)}>Done</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <footer>
-        <div className="t">{cur ? <><strong>{cur.title}</strong><div className="dim">{cur.artist}</div></> : <span className="dim">Nothing playing</span>}</div>
+        <div className="now">
+          {cur && <div className="mini"><Cover t={cur} /></div>}
+          <div className="t">{cur ? <><strong>{cur.title}</strong><div className="dim">{cur.artist}</div></> : <span className="dim">Pick a song to play</span>}</div>
+        </div>
         <div>
           <div className="ctl">
             <button className={shuffle ? 'on' : ''} onClick={() => setShuffle(s => !s)}>Shuffle</button>
-            <button onClick={() => step(-1)}>Prev</button>
-            <button onClick={() => (audio.current.paused ? audio.current.play() : audio.current.pause())}>{playing ? 'Pause' : 'Play'}</button>
-            <button onClick={() => step(1)}>Next</button>
+            <button onClick={() => step(-1)} aria-label="Previous">⏮</button>
+            <button className="big" aria-label={playing ? 'Pause' : 'Play'}
+              onClick={() => cur ? (audio.current.paused ? audio.current.play() : audio.current.pause()) : shown.length && start(shown, 0)}>
+              {playing ? '❚❚' : '▶'}
+            </button>
+            <button onClick={() => step(1)} aria-label="Next">⏭</button>
             <button className={repeat ? 'on' : ''} onClick={() => setRepeat(r => !r)}>Repeat</button>
           </div>
           <div className="bar">
             <span>{fmt(pos)}</span>
-            <input type="range" min="0" max={cur?.duration || 0} step="1" value={pos} aria-label="Seek"
+            <input type="range" min="0" max={cur?.duration || 0} step="1" value={Math.min(pos, cur?.duration || 0)} aria-label="Seek"
               onChange={e => { audio.current.currentTime = e.target.value; }} />
             <span>{fmt(cur?.duration)}</span>
           </div>
