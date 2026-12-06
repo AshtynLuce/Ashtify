@@ -27,6 +27,11 @@ export default function Home() {
   const [status, setStatus] = useState('');
   const [drag, setDrag] = useState(false);
   const [pick, setPick] = useState(null); // track being added to playlists
+  const [q, setQ] = useState('');
+  const [adding, setAdding] = useState(false); // "Add songs" search panel for a playlist
+  const [aq, setAq] = useState('');
+  const [vol, setVol] = useState(1);
+  const [muted, setMuted] = useState(false);
   const audio = useRef(null);
   const cur = queue[idx];
 
@@ -36,14 +41,25 @@ export default function Home() {
   }, []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    const onKey = e => e.key === 'Escape' && setPick(null);
+    const onKey = e => e.key === 'Escape' && (setPick(null), setAdding(false));
     addEventListener('keydown', onKey); return () => removeEventListener('keydown', onKey);
   }, []);
 
-  const shown = view === 'all'
+  const match = (t, s) => {
+    s = s.trim().toLowerCase();
+    return !s || [t.title, t.artist, t.album].some(v => v && v.toLowerCase().includes(s));
+  };
+  const base = view === 'all'
     ? tracks
     : member.filter(m => String(m.playlist_id) === String(view)).map(m => tracks.find(t => t.id === m.track_id)).filter(Boolean);
+  const shown = base.filter(t => match(t, q));
   const inList = (pl, tid) => member.some(m => m.playlist_id === pl && m.track_id === tid);
+
+  useEffect(() => { try { const v = localStorage.getItem('vol'); if (v !== null) setVol(+v); } catch {} }, []);
+  useEffect(() => {
+    audio.current.volume = muted ? 0 : vol;
+    try { localStorage.setItem('vol', vol); } catch {}
+  }, [vol, muted]);
 
   useEffect(() => {
     if (!cur || !('mediaSession' in navigator)) return;
@@ -120,17 +136,17 @@ export default function Home() {
     await fetch(`/api/playlists/${view}`, { method: 'DELETE' }); setView('all'); load();
   }
   async function delTrack(t) {
-    if (!confirm(`Delete "${t.title}" from your library?`)) return;
+    if (!confirm(`Delete "${t.title}" from your music?`)) return;
     await fetch(`/api/tracks?id=${t.id}`, { method: 'DELETE' }); setPick(null); load();
   }
 
-  const title = view === 'all' ? 'Library' : lists.find(l => String(l.id) === String(view))?.name;
+  const title = view === 'all' ? 'Home' : lists.find(l => String(l.id) === String(view))?.name;
   return (
     <>
       <div className="app">
         <aside>
           <h1>Private Player</h1>
-          <button className={`nav ${view === 'all' ? 'on' : ''}`} onClick={() => setView('all')}>Library <span className="dim">{tracks.length}</span></button>
+          <button className={`nav ${view === 'all' ? 'on' : ''}`} onClick={() => setView('all')}>Home <span className="dim">{tracks.length}</span></button>
           {lists.map(l => (
             <button key={l.id} className={`nav ${String(view) === String(l.id) ? 'on' : ''}`} onClick={() => setView(l.id)}>
               <span className="t">{l.name}</span><span className="dim">{l.count}</span>
@@ -151,12 +167,15 @@ export default function Home() {
               <label className="btn">Add music
                 <input type="file" accept="audio/*" multiple hidden onChange={e => importFiles(e.target.files)} />
               </label>
+              {view !== 'all' && <button onClick={() => { setAq(''); setAdding(true); }}>Add songs</button>}
               {view !== 'all' && <button onClick={delList}>Delete playlist</button>}
             </div>
           </header>
+          <input className="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search"
+            value={q} onChange={e => setQ(e.target.value)} />
           <p className="dim status">{status || 'Drag audio files anywhere on this page to add them.'}</p>
 
-          {!shown.length && <p className="empty">{view === 'all' ? 'Your library is empty. Drop some music here to get started.' : 'This playlist is empty. Hit + on any song in the Library to add it.'}</p>}
+          {!shown.length && <p className="empty">{q ? `No matches for "${q}".` : view === 'all' ? 'No music yet. Drop some audio files here to get started.' : 'This playlist is empty. Use Add songs, or hit + on any song on Home.'}</p>}
           <div className="grid">
             {shown.map((t, i) => {
               const isCur = cur?.id === t.id;
@@ -197,6 +216,26 @@ export default function Home() {
         </div>
       )}
 
+      {adding && view !== 'all' && (
+        <div className="modal" onClick={() => setAdding(false)}>
+          <div className="sheet wide" onClick={e => e.stopPropagation()} role="dialog" aria-label="Add songs">
+            <strong>Add songs to {title}</strong>
+            <input type="search" autoFocus placeholder="Search songs, artists, albums" value={aq} onChange={e => setAq(e.target.value)} />
+            <div className="pl tall">
+              {tracks.filter(t => match(t, aq)).map(t => (
+                <div key={t.id} className="addrow">
+                  <div className="mini"><Cover t={t} /></div>
+                  <div className="t grow"><strong>{t.title}</strong><div className="dim t">{[t.artist, t.album].filter(Boolean).join(' – ')}</div></div>
+                  <button className={inList(view, t.id) ? 'on' : ''} onClick={() => toggle(view, t)}>{inList(view, t.id) ? 'Added ✓' : 'Add'}</button>
+                </div>
+              ))}
+              {!tracks.some(t => match(t, aq)) && <p className="dim">No matches.</p>}
+            </div>
+            <div className="sheetfoot"><span /><button className="primary" onClick={() => setAdding(false)}>Done</button></div>
+          </div>
+        </div>
+      )}
+
       <footer>
         <div className="now">
           {cur && <div className="mini"><Cover t={cur} /></div>}
@@ -220,7 +259,11 @@ export default function Home() {
             <span>{fmt(cur?.duration)}</span>
           </div>
         </div>
-        <div />
+        <div className="vol">
+          <button onClick={() => setMuted(m => !m)} aria-label={muted || vol === 0 ? 'Unmute' : 'Mute'}>{muted || vol === 0 ? 'Muted' : 'Vol'}</button>
+          <input type="range" min="0" max="1" step="0.01" value={muted ? 0 : vol} aria-label="Volume"
+            onChange={e => { setMuted(false); setVol(+e.target.value); }} />
+        </div>
       </footer>
       <audio ref={audio} onEnded={() => step(1, true)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
         onTimeUpdate={e => setPos(e.target.currentTime)} />
